@@ -1,0 +1,28 @@
+# Binaries
+/bin/
+/mcp-go
+/migrate-d1
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Coverage & temp
+coverage.out
+coverage.html
+tmp-*.sql
+*.db
+*.sqlite
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
