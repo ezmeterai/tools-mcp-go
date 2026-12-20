@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
+	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 	_ "time/tzdata"
@@ -20,17 +23,43 @@ import (
 	"github.com/ezmeterai/mcp-go/internal/repository/recon"
 	"github.com/ezmeterai/mcp-go/internal/repository/sys"
 	"github.com/ezmeterai/mcp-go/internal/service"
+	httptransport "github.com/ezmeterai/mcp-go/internal/transport/http"
+	"github.com/ezmeterai/mcp-go/internal/transport/mcp"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	slog.SetDefault(logger)
+	envPath := flag.String("env", ".env", "path to optional .env file")
+	transportFlag := flag.String("transport", "", "override TRANSPORT_MODE (http or stdio)")
+	portFlag := flag.String("port", "", "override PORT for HTTP transport")
+	flag.Parse()
+
+	if err := loadDotEnv(*envPath); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to load %s: %v\n", *envPath, err)
+		os.Exit(1)
+	}
 
 	cfg, err := config.Load()
 	if err != nil {
-		logger.Error("failed to load config", "err", err)
+		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
 		os.Exit(1)
 	}
+	if v := strings.TrimSpace(*transportFlag); v != "" {
+		cfg.TransportMode = strings.ToLower(v)
+	}
+	if v := strings.TrimSpace(*portFlag); v != "" {
+		cfg.Port = v
+	}
+	if err := cfg.Validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid config: %v\n", err)
+		os.Exit(1)
+	}
+
+	logOut := os.Stdout
+	if cfg.TransportMode == "stdio" {
+		logOut = os.Stderr
+	}
+	logger := slog.New(slog.NewJSONHandler(logOut, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
 
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -58,43 +87,44 @@ func main() {
 	flipClient := flip.NewForwarderClient(cfg.ForwardURL, cfg.FlipAPIBase, settingsRepo)
 	notifier := easywa.NewClient(cfg.DisableNotifications, settingsRepo, logger)
 
-	// Core services (ready for Fase 4 MCP transport & cron wiring)
+	// Services
 	clk := clock.RealClock{}
-	_ = service.NewSettlementService(flipPaymentRepo, cfg.SettlementLateDays, clk)
-	_ = service.NewSearchService(flipPaymentRepo, sysOrdersRepo, flipClient)
-	_ = service.NewReconcileService(flipPaymentRepo, reconRepo, sysOrdersRepo, flipClient, notifier, clk)
-	_ = service.NewSyncService(flipPaymentRepo, syncRunRepo, backfillRepo, flipClient, cfg, clk)
+	settlementSvc := service.NewSettlementService(flipPaymentRepo, cfg.SettlementLateDays, clk)
+	searchSvc := service.NewSearchService(flipPaymentRepo, sysOrdersRepo, flipClient)
+	reconcileSvc := service.NewReconcileService(flipPaymentRepo, reconRepo, sysOrdersRepo, flipClient, notifier, clk)
+	syncSvc := service.NewSyncService(flipPaymentRepo, syncRunRepo, backfillRepo, flipClient, cfg, clk)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		pingCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-		defer cancel()
-		dbErr := pools.Ping(pingCtx)
-		status := http.StatusOK
-		ok := dbErr == nil
-		if !ok {
-			status = http.StatusServiceUnavailable
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":          ok,
-			"service":     "flip-recon",
-			"mode":        cfg.TransportMode,
-			"environment": cfg.Environment,
-			"timestamp":   time.Now().UTC().Format(time.RFC3339),
-		})
+	// MCP Tool Registry & JSON-RPC 2.0 Dispatcher
+	registry := mcp.NewToolRegistry(mcp.ToolDeps{
+		Settlement: settlementSvc,
+		Search:     searchSvc,
+		Reconcile:  reconcileSvc,
+		Sync:       syncSvc,
+		ReconRepo:  reconRepo,
+		Clock:      clk,
 	})
+	dispatcher := mcp.NewDispatcher(registry)
 
-	srv := &http.Server{
-		Addr:              ":" + cfg.Port,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
+	if cfg.TransportMode == "stdio" {
+		logger.Info("mcp-go starting in stdio transport mode", "tools", len(registry.ToolNames()))
+		if err := mcp.ServeStdio(rootCtx, os.Stdin, os.Stdout, dispatcher); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Error("stdio transport error", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("mcp-go stdio shutdown complete")
+		return
 	}
+
+	handler := httptransport.NewHandler(cfg, dispatcher, registry.ToolNames(), pools.Ping, logger)
+	srv := httptransport.NewServer(cfg, handler)
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("mcp-go server starting", "port", cfg.Port, "environment", cfg.Environment)
+		logger.Info("mcp-go server starting",
+			"port", cfg.Port,
+			"environment", cfg.Environment,
+			"tools", len(registry.ToolNames()),
+		)
 		if sErr := srv.ListenAndServe(); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
 			errCh <- sErr
 		}
@@ -118,4 +148,41 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("mcp-go shutdown complete")
+}
+
+func loadDotEnv(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		idx := strings.IndexByte(line, '=')
+		if idx <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:idx])
+		val := strings.TrimSpace(line[idx+1:])
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = val[1 : len(val)-1]
+		}
+		if _, exists := os.LookupEnv(key); !exists {
+			if err := os.Setenv(key, val); err != nil {
+				return err
+			}
+		}
+	}
+	return scanner.Err()
 }

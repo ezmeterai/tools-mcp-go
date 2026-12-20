@@ -1,7 +1,6 @@
 # Binaries
 /bin/
 /mcp-go
-/migrate-d1
 *.exe
 *.exe~
 *.dll
