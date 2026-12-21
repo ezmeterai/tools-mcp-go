@@ -84,7 +84,7 @@ func main() {
 	settingsRepo := sys.NewSettingsRepository(pools.Sys, cfg)
 
 	// Integrations
-	flipClient := flip.NewForwarderClient(cfg.ForwardURL, cfg.FlipAPIBase, settingsRepo)
+	flipClient := flip.NewClient(cfg, settingsRepo)
 	notifier := easywa.NewClient(cfg.DisableNotifications, settingsRepo, logger)
 
 	// Services

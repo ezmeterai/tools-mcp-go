@@ -24,6 +24,7 @@ type Config struct {
 	DBConnMaxLifetime time.Duration
 
 	ForwardURL         string
+	FlipDirect         bool
 	FlipAPIBase        string
 	FlipPageSize       int
 	LookbackDays       int
@@ -43,6 +44,7 @@ type Config struct {
 
 // Load reads configuration from environment variables with safe defaults and bounds.
 func Load() (Config, error) {
+	forwardURL := getEnvOrDefault("FORWARD_URL", "")
 	cfg := Config{
 		Port:                 getEnvOrDefault("PORT", "8080"),
 		TransportMode:        strings.ToLower(getEnvOrDefault("TRANSPORT_MODE", "http")),
@@ -54,7 +56,8 @@ func Load() (Config, error) {
 		SysMaxOpenConns:      parseBoundedInt("SYS_DB_MAX_OPEN_CONNS", parseBoundedInt("DB_MAX_OPEN_CONNS", 10, 1, 200), 1, 200),
 		DBMaxIdleConns:       parseBoundedInt("DB_MAX_IDLE_CONNS", 5, 0, 100),
 		DBConnMaxLifetime:    parseDuration("DB_CONN_MAX_LIFETIME", 5*time.Minute),
-		ForwardURL:           getEnvOrDefault("FORWARD_URL", "https://flip.ezmeterai.id/forward"),
+		ForwardURL:           forwardURL,
+		FlipDirect:           parseBool("FLIP_DIRECT", forwardURL == ""),
 		FlipAPIBase:          getEnvOrDefault("FLIP_API_BASE", "https://bigflip.id/api/v3"),
 		FlipPageSize:         parseBoundedInt("FLIP_PAGE_SIZE", 200, 1, 500),
 		LookbackDays:         parseBoundedInt("LOOKBACK_DAYS", 2, 1, 30),
@@ -85,9 +88,6 @@ func (c Config) Validate() error {
 	}
 	if c.SysDBDSN == "" {
 		errs = append(errs, errors.New("SYS_DB_DSN is required"))
-	}
-	if c.ForwardURL == "" {
-		errs = append(errs, errors.New("FORWARD_URL is required"))
 	}
 	if c.TransportMode != "http" && c.TransportMode != "stdio" {
 		errs = append(errs, fmt.Errorf("TRANSPORT_MODE must be 'http' or 'stdio', got %q", c.TransportMode))

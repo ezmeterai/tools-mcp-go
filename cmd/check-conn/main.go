@@ -256,7 +256,7 @@ func checkFlipForwarder(parent context.Context, cfg config.Config, sysDB *sqlx.D
 	defer cancel()
 
 	settingsRepo := sys.NewSettingsRepository(sysDB, cfg)
-	flipClient := flip.NewForwarderClient(cfg.ForwardURL, cfg.FlipAPIBase, settingsRepo)
+	flipClient := flip.NewClient(cfg, settingsRepo)
 
 	todayWIB := clock.TodayWIB()
 	yesterdayWIB := clock.MustAddDaysWIB(todayWIB, -1)
@@ -268,10 +268,18 @@ func checkFlipForwarder(parent context.Context, cfg config.Config, sysDB *sqlx.D
 		Pagination: 1,
 		SortType:   "sort_desc",
 	})
-	baseDetails := fmt.Sprintf("forward_url=%s flip_api_base=%s window=%s..%s", cfg.ForwardURL, cfg.FlipAPIBase, yesterdayWIB, todayWIB)
+	mode := "forwarder"
+	if strings.TrimSpace(cfg.ForwardURL) == "" || cfg.FlipDirect {
+		mode = "direct"
+	}
+	baseDetails := fmt.Sprintf("mode=%s flip_api_base=%s window=%s..%s", mode, cfg.FlipAPIBase, yesterdayWIB, todayWIB)
+	if mode == "forwarder" {
+		baseDetails = fmt.Sprintf("mode=%s forward_url=%s flip_api_base=%s window=%s..%s", mode, cfg.ForwardURL, cfg.FlipAPIBase, yesterdayWIB, todayWIB)
+	}
+	checkName := fmt.Sprintf("Flip API (%s)", mode)
 	if err != nil {
 		return checkResult{
-			name:    "Flip Forwarder / API",
+			name:    checkName,
 			ok:      false,
 			elapsed: time.Since(start),
 			details: baseDetails,
@@ -280,7 +288,7 @@ func checkFlipForwarder(parent context.Context, cfg config.Config, sysDB *sqlx.D
 	}
 
 	return checkResult{
-		name:    "Flip Forwarder / API",
+		name:    checkName,
 		ok:      true,
 		elapsed: time.Since(start),
 		details: fmt.Sprintf("%s total_data=%d total_page=%d page=%d items=%d", baseDetails, resp.TotalData, resp.TotalPage, resp.Page, len(resp.Data)),

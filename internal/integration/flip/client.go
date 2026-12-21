@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ezmeterai/mcp-go/internal/config"
 	"github.com/ezmeterai/mcp-go/internal/domain"
 	"github.com/ezmeterai/mcp-go/internal/repository/sys"
 )
@@ -35,10 +36,154 @@ type FetchPageParams struct {
 	SortType   string
 }
 
-// Client calls Flip API v3 via the static-IP forward proxy.
+// Client calls Flip API v3 directly or via the static-IP forward proxy.
 type Client interface {
 	FetchPaymentsPage(ctx context.Context, params FetchPageParams) (domain.FlipPaymentListResponse, error)
 	FetchSingleLinkPayments(ctx context.Context, linkID string) (domain.FlipPaymentListResponse, error)
+}
+
+// NewClient selects DirectClient when FORWARD_URL is empty or FLIP_DIRECT is true,
+// and falls back to ForwarderClient otherwise.
+func NewClient(cfg config.Config, settings sys.SettingsProvider) Client {
+	if strings.TrimSpace(cfg.ForwardURL) == "" || cfg.FlipDirect {
+		return NewDirectClient(cfg.FlipAPIBase, settings)
+	}
+	return NewForwarderClient(cfg.ForwardURL, cfg.FlipAPIBase, settings)
+}
+
+// DirectClient implements Client by calling FLIP_API_BASE directly over HTTP GET.
+type DirectClient struct {
+	flipAPIBase    string
+	settings       sys.SettingsProvider
+	httpClient     *http.Client
+	maxRetries     int
+	retryBaseDelay time.Duration
+}
+
+// NewDirectClient creates a direct Flip API v3 client with a 45s timeout and 3 retries.
+func NewDirectClient(flipAPIBase string, settings sys.SettingsProvider) *DirectClient {
+	return &DirectClient{
+		flipAPIBase: strings.TrimRight(strings.TrimSpace(flipAPIBase), "/"),
+		settings:    settings,
+		httpClient: &http.Client{
+			Timeout: 45 * time.Second,
+		},
+		maxRetries:     3,
+		retryBaseDelay: 1 * time.Second,
+	}
+}
+
+// FetchPaymentsPage calls GET /v3/pwf/payment directly on Flip API.
+func (c *DirectClient) FetchPaymentsPage(ctx context.Context, params FetchPageParams) (domain.FlipPaymentListResponse, error) {
+	targetURL := buildPaymentsPageURL(c.flipAPIBase, params)
+	return c.callDirect(ctx, targetURL)
+}
+
+// FetchSingleLinkPayments calls GET /v3/pwf/{linkId}/payment?sort_type=sort_desc directly on Flip API.
+func (c *DirectClient) FetchSingleLinkPayments(ctx context.Context, linkID string) (domain.FlipPaymentListResponse, error) {
+	targetURL := buildSingleLinkPaymentsURL(c.flipAPIBase, linkID)
+	return c.callDirect(ctx, targetURL)
+}
+
+func (c *DirectClient) callDirect(ctx context.Context, targetURL string) (domain.FlipPaymentListResponse, error) {
+	creds, err := c.settings.GetFlipSetting(ctx)
+	if err != nil {
+		return domain.FlipPaymentListResponse{}, err
+	}
+	if creds.APIKey == "" {
+		return domain.FlipPaymentListResponse{}, errors.New("missing Flip api_key")
+	}
+
+	basicAuth := base64.StdEncoding.EncodeToString([]byte(creds.APIKey + ":"))
+
+	var lastErr error
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if attempt > 0 {
+			backoff := c.retryBaseDelay * time.Duration(attempt)
+			select {
+			case <-ctx.Done():
+				return domain.FlipPaymentListResponse{}, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return domain.FlipPaymentListResponse{}, err
+		}
+		req.Header.Set("Authorization", "Basic "+basicAuth)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "ezmeterai-mcp-go/1.0")
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return domain.FlipPaymentListResponse{}, ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+
+		respBytes, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 499 {
+			lastErr = fmt.Errorf("Flip API HTTP %d", resp.StatusCode)
+			continue
+		}
+
+		parsed, decodeErr := decodePaymentListResponse(respBytes)
+		if decodeErr != nil {
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 && attempt < c.maxRetries {
+				lastErr = decodeErr
+				continue
+			}
+			clean := sanitizeHTMLText(string(respBytes))
+			if len(clean) > 600 {
+				clean = clean[:600]
+			}
+			return domain.FlipPaymentListResponse{}, fmt.Errorf("Flip non-JSON response (HTTP %d): %s", resp.StatusCode, clean)
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			snippet := string(bytes.TrimSpace(respBytes))
+			if len(snippet) > 400 {
+				snippet = snippet[:400]
+			}
+			return domain.FlipPaymentListResponse{}, fmt.Errorf("Flip API HTTP %d: %s", resp.StatusCode, snippet)
+		}
+
+		return parsed, nil
+	}
+
+	if lastErr != nil {
+		return domain.FlipPaymentListResponse{}, lastErr
+	}
+	return domain.FlipPaymentListResponse{}, errors.New("Flip request failed after retries")
+}
+
+func buildPaymentsPageURL(flipAPIBase string, params FetchPageParams) string {
+	sortType := params.SortType
+	if sortType == "" {
+		sortType = "sort_asc"
+	}
+	qs := url.Values{}
+	qs.Set("start_date", params.StartDate)
+	qs.Set("end_date", params.EndDate)
+	qs.Set("pagination", strconv.Itoa(params.Pagination))
+	qs.Set("page", strconv.Itoa(params.Page))
+	qs.Set("sort_by", "created_at")
+	qs.Set("sort_type", sortType)
+
+	return fmt.Sprintf("%s/pwf/payment?%s", flipAPIBase, qs.Encode())
+}
+
+func buildSingleLinkPaymentsURL(flipAPIBase, linkID string) string {
+	return fmt.Sprintf("%s/pwf/%s/payment?sort_type=sort_desc", flipAPIBase, url.PathEscape(strings.TrimSpace(linkID)))
 }
 
 // ForwarderClient implements Client over HTTP POST to FORWARD_URL.
@@ -79,25 +224,13 @@ type forwardRequest struct {
 
 // FetchPaymentsPage calls GET /v3/pwf/payment via forwarder.
 func (c *ForwarderClient) FetchPaymentsPage(ctx context.Context, params FetchPageParams) (domain.FlipPaymentListResponse, error) {
-	sortType := params.SortType
-	if sortType == "" {
-		sortType = "sort_asc"
-	}
-	qs := url.Values{}
-	qs.Set("start_date", params.StartDate)
-	qs.Set("end_date", params.EndDate)
-	qs.Set("pagination", strconv.Itoa(params.Pagination))
-	qs.Set("page", strconv.Itoa(params.Page))
-	qs.Set("sort_by", "created_at")
-	qs.Set("sort_type", sortType)
-
-	targetURL := fmt.Sprintf("%s/pwf/payment?%s", c.flipAPIBase, qs.Encode())
+	targetURL := buildPaymentsPageURL(c.flipAPIBase, params)
 	return c.callViaForwarder(ctx, targetURL, http.MethodGet, nil)
 }
 
 // FetchSingleLinkPayments calls GET /v3/pwf/{linkId}/payment?sort_type=sort_desc via forwarder.
 func (c *ForwarderClient) FetchSingleLinkPayments(ctx context.Context, linkID string) (domain.FlipPaymentListResponse, error) {
-	targetURL := fmt.Sprintf("%s/pwf/%s/payment?sort_type=sort_desc", c.flipAPIBase, url.PathEscape(strings.TrimSpace(linkID)))
+	targetURL := buildSingleLinkPaymentsURL(c.flipAPIBase, linkID)
 	return c.callViaForwarder(ctx, targetURL, http.MethodGet, nil)
 }
 
