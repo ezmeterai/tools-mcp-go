@@ -115,6 +115,42 @@ func TestRunDailyReconciliation_Pass1AndPass2AndNotify(t *testing.T) {
 	if !strings.Contains(notifier.messages[0], "*[FLIP RECONCILIATION 2026-12-15]* — *MISMATCH*") {
 		t.Fatalf("unexpected WA message: %s", notifier.messages[0])
 	}
+	if reconRepo.savedSummary.NotifiedAt == nil {
+		t.Fatalf("expected NotifiedAt to be set on mismatch notification")
+	}
+}
+
+func TestRunDailyReconciliation_MatchedSuppressesNotification(t *testing.T) {
+	pgRepo := &mockFlipPaymentRepo{
+		successfulForDate: []domain.PgFlipPayment{
+			{ID: "PG1", LinkID: "10001", ReferenceID: strPtr("INV1"), Amount: 10000, Status: "SUCCESSFUL", CreatedAt: "2026-12-15 09:00:00"},
+		},
+	}
+	sysRepo := &mockOrdersRepo{
+		paidOnDate: []domain.SysOrder{
+			{OrderID: 1, InvoiceID: "INV1", OrderStatus: "paid", Total: 10000, LinkID: strPtr("10001")},
+		},
+	}
+	reconRepo := &mockReconciliationRepo{}
+	notifier := &mockNotifier{returnOK: true}
+	svc := NewReconcileService(pgRepo, reconRepo, sysRepo, nil, notifier, fixedClock{t: wibTime(2026, 12, 16, 1, 0)})
+
+	res, err := svc.RunDailyReconciliation(context.Background(), "2026-12-15", true)
+	if err != nil {
+		t.Fatalf("RunDailyReconciliation error: %v", err)
+	}
+	if res.Status != domain.RunStatusMatched {
+		t.Fatalf("expected status %s, got %s", domain.RunStatusMatched, res.Status)
+	}
+	if res.Notified {
+		t.Fatalf("expected Notified=false when status is matched, got true")
+	}
+	if len(notifier.messages) != 0 {
+		t.Fatalf("expected 0 notifier calls when status is matched, got %d", len(notifier.messages))
+	}
+	if reconRepo.savedSummary.NotifiedAt != nil {
+		t.Fatalf("expected NotifiedAt=nil when notification is suppressed, got %v", *reconRepo.savedSummary.NotifiedAt)
+	}
 }
 
 func TestReconcileByInvoices_LiveCheckAndAutoResolve(t *testing.T) {

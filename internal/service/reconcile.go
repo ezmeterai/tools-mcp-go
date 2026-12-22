@@ -478,7 +478,8 @@ func (s *ReconcileService) RunDailyReconciliation(
 
 	notified := false
 	var notifiedAt *string
-	if notify && s.notifier != nil {
+	// Notify EasyWA only on mismatch
+	if notify && status == domain.RunStatusMismatch && s.notifier != nil {
 		waMessage := buildDailyReconWAMessage(
 			targetDate,
 			status,
